@@ -1,0 +1,11 @@
+# Keep per-machine settings and credentials out of version control.
+.env
+
+# Install dependencies from the manifest instead of tracking their files.
+node_modules/
+
+# Keep local database and runtime data outside version control.
+data/
+
+# Ignore npm diagnostic output.
+npm-debug.log*
