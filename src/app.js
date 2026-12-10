@@ -8,6 +8,8 @@ const { hashPassword, hashSessionToken, verifyPassword } = require("./passwords"
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,32}$/;
+const DEFAULT_ADMIN_PAGE_SIZE = 25;
+const MAX_ADMIN_PAGE_SIZE = 100;
 // Use the same password-verification work for unknown identifiers to reduce account enumeration signals.
 const DUMMY_SALT = "petproject-dummy-password-salt";
 const DUMMY_HASH = "0".repeat(128);
@@ -24,7 +26,19 @@ function publicUser(user) {
         name: user.full_name,
         username: user.username,
         email: user.email,
-        role: user.role
+        role: user.role,
+        portfolioUrl: user.portfolio_url || ""
+    };
+}
+
+function adminUserSummary(user) {
+    return {
+        id: String(user._id),
+        fullName: user.full_name,
+        username: user.username,
+        email: user.email,
+        userType: user.role === "platform-admin" ? "Admin" : "User",
+        isActive: user.is_active !== false
     };
 }
 
@@ -97,7 +111,7 @@ function createApp({ database, config, mailer, now = Date.now }) {
         }
 
         const user = await database.users.findOne({ _id: session.user_id });
-        if (!user) {
+        if (!user || user.is_active === false) {
             await database.sessions.deleteOne({ _id: tokenHash });
             clearSessionCookie(response);
             return null;
@@ -121,7 +135,8 @@ function createApp({ database, config, mailer, now = Date.now }) {
             full_name: user.full_name,
             username: user.username,
             email: user.email,
-            role: user.role
+            role: user.role,
+            portfolio_url: user.portfolio_url || ""
         };
     };
 
@@ -149,6 +164,19 @@ function createApp({ database, config, mailer, now = Date.now }) {
         }
 
         next();
+    };
+
+    const recordAdminUserHistory = async (request, userId, action, changes) => {
+        await database.userUpdateHistory.insertOne({
+            _id: randomUUID(),
+            user_id: userId,
+            admin_id: request.user._id,
+            admin_name: request.user.full_name,
+            admin_username: request.user.username,
+            action,
+            changes,
+            changed_at: now()
+        });
     };
 
     // An update pipeline makes each failed-attempt increment atomic across concurrent requests.
@@ -235,7 +263,12 @@ function createApp({ database, config, mailer, now = Date.now }) {
         return {
             locked: attempts.locked_until !== null && attempts.locked_until > timestamp,
             newlyLocked,
-            lockedUntil: attempts.locked_until
+            lockedUntil: attempts.locked_until,
+            failedAttempts: attempts.failed_attempts,
+            attemptsRemaining: Math.max(
+                0,
+                config.maxFailedLoginAttempts - attempts.failed_attempts
+            )
         };
     };
 
@@ -249,7 +282,7 @@ function createApp({ database, config, mailer, now = Date.now }) {
         if (user.role !== role) {
             const destination = user.role === "platform-admin"
                 ? "/admin_dashboard.html"
-                : "/dashboard.html";
+                : "/index.html";
             return response.redirect(destination);
         }
 
@@ -315,6 +348,7 @@ function createApp({ database, config, mailer, now = Date.now }) {
                 username,
                 email,
                 role: "portfolio-user",
+                is_active: true,
                 password_salt: credentials.salt,
                 password_hash: credentials.hash,
                 created_at: now()
@@ -373,7 +407,9 @@ function createApp({ database, config, mailer, now = Date.now }) {
             if (attempts && attempts.locked_until > timestamp) {
                 return response.status(423).json({
                     success: false,
-                    message: "Account temporarily locked. Please try again later."
+                    message: `Account temporarily locked after ${attempts.failed_attempts} failed login attempts. Please try again later.`,
+                    failedAttempts: attempts.failed_attempts,
+                    attemptsRemaining: 0
                 });
             }
 
@@ -382,6 +418,13 @@ function createApp({ database, config, mailer, now = Date.now }) {
                 user ? user.password_salt : DUMMY_SALT,
                 user ? user.password_hash : DUMMY_HASH
             );
+
+            if (user && user.is_active === false) {
+                return response.status(401).json({
+                    success: false,
+                    message: "Invalid username or email, or password."
+                });
+            }
 
             if (!user || !validPassword) {
                 const failedAttempt = await recordFailedAttempt(loginKey);
@@ -398,13 +441,20 @@ function createApp({ database, config, mailer, now = Date.now }) {
                     }
                     return response.status(423).json({
                         success: false,
-                        message: "Account temporarily locked. Please try again later."
+                        message: `Account temporarily locked after ${failedAttempt.failedAttempts} failed login attempts. Please try again later.`,
+                        failedAttempts: failedAttempt.failedAttempts,
+                        attemptsRemaining: 0
                     });
                 }
 
+                const remainingMessage = failedAttempt.attemptsRemaining === 1
+                    ? "1 login attempt remains before temporary lockout."
+                    : `${failedAttempt.attemptsRemaining} login attempts remain before temporary lockout.`;
                 return response.status(401).json({
                     success: false,
-                    message: "Invalid username or email, or password."
+                    message: `Invalid username or email, or password. ${remainingMessage}`,
+                    failedAttempts: failedAttempt.failedAttempts,
+                    attemptsRemaining: failedAttempt.attemptsRemaining
                 });
             }
 
@@ -439,25 +489,397 @@ function createApp({ database, config, mailer, now = Date.now }) {
         response.json({ success: true });
     });
 
-    app.get(
-        "/api/admin/dashboard",
+    app.put(
+        "/api/portfolio/draft",
         requireAuthentication,
-        requireRole("platform-admin"),
-        async (request, response) => {
-            const userCount = await database.users.countDocuments();
-            response.json({ success: true, data: { userCount } });
+        requireRole("portfolio-user"),
+        async (request, response, next) => {
+            try {
+                const body = request.body || {};
+                const details = body.details && typeof body.details === "object"
+                    ? body.details
+                    : {};
+                const experiences = Array.isArray(body.experiences)
+                    ? body.experiences
+                    : [];
+                const timestamp = now();
+                const existing = await database.portfolios.findOne({ user_id: request.user._id });
+                const status = existing && existing.status === "published" ? "published" : "draft";
+
+                await database.portfolios.updateOne(
+                    { user_id: request.user._id },
+                    {
+                        $set: {
+                            details,
+                            experiences,
+                            status,
+                            updated_at: timestamp
+                        },
+                        $setOnInsert: {
+                            user_id: request.user._id,
+                            created_at: timestamp
+                        }
+                    },
+                    { upsert: true }
+                );
+
+                return response.json({
+                    success: true,
+                    portfolio: { status, updatedAt: timestamp }
+                });
+            } catch (error) {
+                next(error);
+            }
         }
     );
 
+    app.post(
+        "/api/portfolio/publish",
+        requireAuthentication,
+        requireRole("portfolio-user"),
+        async (request, response, next) => {
+            try {
+                const timestamp = now();
+                const portfolioUrl = `/portfolio.html?username=${encodeURIComponent(request.user.username)}`;
+                await database.portfolios.updateOne(
+                    { user_id: request.user._id },
+                    {
+                        $set: {
+                            status: "published",
+                            published_at: timestamp,
+                            updated_at: timestamp,
+                            portfolio_url: portfolioUrl
+                        },
+                        $setOnInsert: {
+                            user_id: request.user._id,
+                            created_at: timestamp,
+                            details: {},
+                            experiences: []
+                        }
+                    },
+                    { upsert: true }
+                );
+                await database.users.updateOne(
+                    { _id: request.user._id },
+                    { $set: { portfolio_url: portfolioUrl } }
+                );
+
+                return response.json({
+                    success: true,
+                    portfolio: { status: "published", portfolioUrl, publishedAt: timestamp }
+                });
+            } catch (error) {
+                next(error);
+            }
+        }
+    );
+
+    // Protect every admin API route before it can read platform data.
+    app.use("/api/admin", requireAuthentication, requireRole("platform-admin"));
+
+    app.get(
+        "/api/admin/dashboard",
+        async (request, response) => {
+            const requestedPage = request.query.page === undefined
+                ? 1
+                : Number(request.query.page);
+            const pageSize = request.query.pageSize === undefined
+                ? DEFAULT_ADMIN_PAGE_SIZE
+                : Number(request.query.pageSize);
+
+            if (
+                !Number.isSafeInteger(requestedPage) || requestedPage < 1
+                || !Number.isSafeInteger(pageSize)
+                || pageSize < 1 || pageSize > MAX_ADMIN_PAGE_SIZE
+            ) {
+                return response.status(400).json({
+                    success: false,
+                    message: "Page must be a positive integer and page size must be between 1 and 100."
+                });
+            }
+
+            const userCount = await database.users.countDocuments();
+            const portfolioCount = await database.portfolios.countDocuments();
+            const publishedCount = await database.portfolios.countDocuments({ status: "published" });
+            const totalPages = Math.ceil(userCount / pageSize);
+            const page = totalPages === 0 ? 1 : Math.min(requestedPage, totalPages);
+            const userRecords = await database.users.find(
+                {},
+                {
+                    projection: {
+                        _id: 1,
+                        full_name: 1,
+                        username: 1,
+                        email: 1,
+                        role: 1,
+                        is_active: 1
+                    }
+                }
+            )
+                .sort({ username: 1, email: 1 })
+                .skip((page - 1) * pageSize)
+                .limit(pageSize)
+                .toArray();
+            const users = userRecords.map(adminUserSummary);
+
+            response.json({
+                success: true,
+                data: {
+                    userCount,
+                    portfolioCount,
+                    publishedCount,
+                    users,
+                    page,
+                    pageSize,
+                    totalPages
+                }
+            });
+        }
+    );
+
+    app.get("/api/admin/users/:userId/history", async (request, response, next) => {
+        try {
+            const user = await database.users.findOne(
+                { _id: request.params.userId },
+                { projection: { _id: 1 } }
+            );
+            if (!user) {
+                return response.status(404).json({
+                    success: false,
+                    message: "User not found."
+                });
+            }
+
+            const history = await database.userUpdateHistory.find({ user_id: user._id })
+                .sort({ changed_at: -1, _id: -1 })
+                .toArray();
+            return response.json({
+                success: true,
+                data: {
+                    entries: history.map((entry) => ({
+                        id: String(entry._id),
+                        action: entry.action,
+                        adminName: entry.admin_name,
+                        adminUsername: entry.admin_username,
+                        changedAt: new Date(entry.changed_at).toISOString(),
+                        changes: entry.changes
+                    }))
+                }
+            });
+        } catch (error) {
+            next(error);
+        }
+    });
+
+    app.put("/api/admin/users/:userId", async (request, response, next) => {
+        try {
+            const body = request.body || {};
+            const fullName = typeof body.fullName === "string" ? body.fullName.trim() : "";
+            const email = typeof body.email === "string" ? normalizeEmail(body.email) : "";
+
+            if (!fullName || fullName.length > 100 || !EMAIL_PATTERN.test(email) || email.length > 254) {
+                return response.status(400).json({
+                    success: false,
+                    message: "Enter a valid full name and email address."
+                });
+            }
+
+            const user = await database.users.findOne({ _id: request.params.userId });
+            if (!user) {
+                return response.status(404).json({
+                    success: false,
+                    message: "User not found."
+                });
+            }
+
+            const existingEmail = await database.users.findOne({
+                email,
+                _id: { $ne: user._id }
+            });
+            if (existingEmail) {
+                return response.status(409).json({
+                    success: false,
+                    message: "That email address is already in use."
+                });
+            }
+
+            const changes = [];
+            if (user.full_name !== fullName) {
+                changes.push({
+                    field: "Full name",
+                    oldValue: user.full_name,
+                    newValue: fullName
+                });
+            }
+            if (user.email !== email) {
+                changes.push({
+                    field: "Email",
+                    oldValue: user.email,
+                    newValue: email
+                });
+            }
+
+            const updateResult = await database.users.updateOne(
+                { _id: user._id },
+                { $set: { full_name: fullName, email } }
+            );
+            if (updateResult.matchedCount === 0) {
+                return response.status(404).json({
+                    success: false,
+                    message: "User not found."
+                });
+            }
+            if (user.email !== email) {
+                await database.loginAttempts.deleteMany({ _id: { $in: [user.email, email] } });
+            }
+            if (changes.length > 0) {
+                await recordAdminUserHistory(request, user._id, "Profile updated", changes);
+            }
+
+            return response.json({
+                success: true,
+                user: adminUserSummary({ ...user, full_name: fullName, email })
+            });
+        } catch (error) {
+            if (error.code === 11000) {
+                return response.status(409).json({
+                    success: false,
+                    message: "That email address is already in use."
+                });
+            }
+            next(error);
+        }
+    });
+
+    app.patch("/api/admin/users/:userId/status", async (request, response, next) => {
+        try {
+            const { isActive } = request.body || {};
+            if (typeof isActive !== "boolean") {
+                return response.status(400).json({
+                    success: false,
+                    message: "Account status must be active or inactive."
+                });
+            }
+
+            const user = await database.users.findOne({ _id: request.params.userId });
+            if (!user) {
+                return response.status(404).json({
+                    success: false,
+                    message: "User not found."
+                });
+            }
+
+            if (!isActive && user._id === request.user._id) {
+                return response.status(409).json({
+                    success: false,
+                    message: "You cannot deactivate your own account."
+                });
+            }
+
+            if (!isActive && user.role === "platform-admin" && user.is_active !== false) {
+                const activeAdminCount = await database.users.countDocuments({
+                    role: "platform-admin",
+                    is_active: { $ne: false }
+                });
+                if (activeAdminCount <= 1) {
+                    return response.status(409).json({
+                        success: false,
+                        message: "At least one active platform administrator must remain."
+                    });
+                }
+            }
+
+            const updateResult = await database.users.updateOne(
+                { _id: user._id },
+                { $set: { is_active: isActive } }
+            );
+            if (updateResult.matchedCount === 0) {
+                return response.status(404).json({
+                    success: false,
+                    message: "User not found."
+                });
+            }
+            if (!isActive) {
+                await database.sessions.deleteMany({ user_id: user._id });
+                await database.loginAttempts.deleteOne({ _id: user.email });
+            }
+            if ((user.is_active !== false) !== isActive) {
+                await recordAdminUserHistory(request, user._id, "Account status changed", [{
+                    field: "Status",
+                    oldValue: user.is_active === false ? "Inactive" : "Active",
+                    newValue: isActive ? "Active" : "Inactive"
+                }]);
+            }
+
+            return response.json({
+                success: true,
+                user: adminUserSummary({ ...user, is_active: isActive })
+            });
+        } catch (error) {
+            next(error);
+        }
+    });
+
+    app.delete("/api/admin/users/:userId", async (request, response, next) => {
+        try {
+            const user = await database.users.findOne({ _id: request.params.userId });
+            if (!user) {
+                return response.status(404).json({
+                    success: false,
+                    message: "User not found."
+                });
+            }
+
+            if (user._id === request.user._id) {
+                return response.status(409).json({
+                    success: false,
+                    message: "You cannot delete your own account."
+                });
+            }
+
+            if (user.role === "platform-admin" && user.is_active !== false) {
+                const activeAdminCount = await database.users.countDocuments({
+                    role: "platform-admin",
+                    is_active: { $ne: false }
+                });
+                if (activeAdminCount <= 1) {
+                    return response.status(409).json({
+                        success: false,
+                        message: "At least one active platform administrator must remain."
+                    });
+                }
+            }
+
+            const deletion = await database.users.deleteOne({ _id: user._id });
+            if (deletion.deletedCount === 0) {
+                return response.status(404).json({
+                    success: false,
+                    message: "User not found."
+                });
+            }
+            await database.sessions.deleteMany({ user_id: user._id });
+            await database.loginAttempts.deleteOne({ _id: user.email });
+
+            return response.json({ success: true });
+        } catch (error) {
+            next(error);
+        }
+    });
+
     // Serve role-gated pages before the general static middleware.
     app.get("/", (request, response) => response.redirect("/login.html"));
-    app.get("/dashboard.html", requirePageRole("portfolio-user"), sendPage("dashboard.html"));
+    app.get("/index.html", requirePageRole("portfolio-user"), sendPage("index.html"));
+    app.get(
+        "/dashboard.html",
+        requirePageRole("portfolio-user"),
+        (request, response) => response.redirect("/index.html")
+    );
     app.get("/admin_dashboard.html", requirePageRole("platform-admin"), sendPage("admin_dashboard.html"));
     app.get("/portfolio.html", requirePageRole("portfolio-user"), sendPage("portfolio.html"));
     app.get(
         "/dashboard-layout/dashboard.html",
         requirePageRole("portfolio-user"),
-        sendPage(path.join("dashboard-layout", "dashboard.html"))
+        (request, response) => response.redirect("/index.html")
     );
 
     app.use("/api", (request, response) => {

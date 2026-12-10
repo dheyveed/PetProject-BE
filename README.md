@@ -37,15 +37,21 @@ npm start
 
 Open `http://127.0.0.1:3000/login.html`. The backend connects to the configured Atlas database and creates its indexes on startup. Public signups create `portfolio-user` accounts and sign in immediately.
 
-To inspect the same data in MongoDB Compass, connect using the same Atlas connection string and open the `petproject` database. The backend creates `users`, `sessions`, and `login_attempts` collections as they are needed. Existing records in the old local SQLite file are not copied automatically.
+To inspect the same data in MongoDB Compass, connect using the same Atlas connection string and open the `petproject` database. The backend creates `users`, `sessions`, `login_attempts`, and `admin_user_history` collections as they are needed. Existing records in the old local SQLite file are not copied automatically.
 
 <!-- API routes and security behavior implemented by the service. -->
 ## Authentication behavior
 
 - `POST /api/auth/register` validates and creates portfolio-user accounts.
-- `POST /api/auth/login` accepts a username or email and password, enforces configurable failed-login lockout, and returns `{ success, user: { id, name, username, email, role } }`. The `username` field may contain either identifier; the legacy `email` field is also accepted.
+- `POST /api/auth/login` accepts a username or email and password, enforces configurable failed-login lockout, and returns `{ success, user: { id, name, username, email, role } }`. Failed-login responses report the number of attempts remaining; lockout responses report the failed-attempt count. The `username` field may contain either identifier; the legacy `email` field is also accepted.
 - `POST /api/auth/logout`, `POST /api/auth/activity`, and `GET /api/auth/me` manage the session.
-- `GET /api/admin/dashboard` requires the `platform-admin` role.
+- `PUT /api/portfolio/draft` saves a portfolio draft for the signed-in portfolio user. `POST /api/portfolio/publish` publishes it and assigns a portfolio URL.
+- All `/api/admin/*` APIs require an authenticated `platform-admin` session; this authorization runs before route handlers can read platform data.
+- `GET /api/admin/dashboard` returns a page of user summaries with ID, full name, username, email, user type, and active status. It defaults to 25 users per page; `pageSize` can be set from 1 to 100. Passwords and internal account fields are not returned.
+- `GET /api/admin/users/:userId/history` returns the user's admin update history, including changed values, the acting administrator, and timestamp. Profile edits and account status changes are recorded.
+- `PUT /api/admin/users/:userId` updates a user's full name and email.
+- `PATCH /api/admin/users/:userId/status` accepts `{ "isActive": true|false }` to activate or deactivate an account. Deactivation revokes existing sessions and prevents new logins.
+- `DELETE /api/admin/users/:userId` permanently deletes an account and revokes its sessions. Administrators cannot deactivate or delete themselves, and the API prevents removal of the last active platform administrator.
 - Dashboard HTML routes also require an authenticated session and the appropriate role.
 - Passwords are stored as salted scrypt hashes. Session IDs are random, stored hashed in MongoDB, and sent in HttpOnly cookies.
 - Lockout defaults are five failed attempts for 15 minutes. Session inactivity defaults to 30 minutes. Override these using `.env`.

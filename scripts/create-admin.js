@@ -38,6 +38,7 @@ async function main() {
             username,
             email,
             role: "platform-admin",
+            is_active: true,
             password_salt: credentials.salt,
             password_hash: credentials.hash,
             created_at: Date.now()
